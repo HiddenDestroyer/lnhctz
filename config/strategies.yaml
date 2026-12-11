@@ -1,0 +1,44 @@
+# `strategy_host` binary (docs/plan.md F3-06): strategy instances on live public market data.
+# PAPER ONLY: the process refuses to start with any other execution mode.
+# Loaded from $ST_CONFIG_PATH (default config/strategies.yaml). One file per instance in `instances_dir`.
+
+execution:
+  mode: paper
+
+api:
+  host: 0.0.0.0
+  port: 8087
+  allowed_origins: ["http://localhost:3300", "http://127.0.0.1:3300", "http://localhost:3310", "http://127.0.0.1:3310"]
+  allowed_hosts: ["localhost:8087", "127.0.0.1:8087", "[::1]:8087", "strategy-host:8087"]
+
+instances_dir: config/strategies
+fees_dir: config/fees
+
+# Messages an instance may fall behind the feed; then it goes stale and resyncs.
+queue: 8192
+
+# Limits over all instances together, on top of each instance's own `limits`.
+risk:
+  # Positions plus resting orders, the worse side per instrument. Keep it above the sum of the instances'
+  # position caps: a step that contains one order too many is refused as a whole, its reducing orders included.
+  # Owner 2026-12-15: paper testing of many strategies at once, so the host cap is set out of the way;
+  # each instance still has its own position cap.
+  max_gross_usd: 1000000
+  # Of the summed day-start equity. Halts every instance (`on_kill`: flatten or hold) until the next UTC midnight.
+  daily_loss_pct: 0.03
+  # Kills every instance within a second while it exists; the first line is the reason. From the repository root:
+  # `echo reason > config/KILL`. Removing the file does not clear the kill.
+  kill_file: config/KILL
+
+# Inputs of these instances, for a bit-exact replay (`replay` binary). One file per start, ends at either cap.
+capture:
+  instances: [probe-a, probe-b]
+  dir: /captures
+  max_mb: 1024
+  max_mins: 65
+
+# Write-ahead journal of orders and fills (LAT-09b): an append returns after write(2), so a killed process loses nothing.
+# Paper: fsync off (the paper venue lives in the same process and dies with it). Before live: fsync on a real disk.
+# The directory must exist (named volume `strategy_journal` in docker-compose.yml), else the host refuses to start.
+journal:
+  dir: /journal

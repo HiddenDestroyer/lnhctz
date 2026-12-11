@@ -1,0 +1,703 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+//! `mm_bot` binary: wires every task per ТЗ §2.2 / §16.2 and runs until
+//! SIGINT/SIGTERM or kill switch (§16.3).
+//!
+//! Startup order (§16.2): config → classifier → DB → paper venue clients →
+//! market-data feeds → signal/regime → quoting → risk/router → reconciler →
+//! persistence → dashboard API → kill-switch self-test → main wait loop.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bot_core::bus::{Bus, FillPersistReceiver};
+use bot_core::config::AppConfig;
+use bot_core::market_data::{self, FreshMids};
+use bot_core::monitors::{self, ClockMonitorConfig, HealthSamplerConfig};
+use bot_core::persistence::order_events::{OrderEventSink, PgOrderEventSink};
+use bot_core::persistence::repositories::risk_state;
+use bot_core::persistence::PersistenceWriter;
+use bot_core::regime::features::SignalFeatures;
+use bot_core::regime::debounce::RegimeDebouncer;
+use bot_core::regime::{build_classifier, Classifier};
+use bot_core::restore::{self, RestoredState};
+use bot_core::risk::manager::RiskBaselines;
+use bot_core::risk::{breach_reason, DailyLossLimit, KillSwitch};
+use bot_core::routing::router::spawn_fill_forwarder_with;
+use bot_core::routing::FillPnlTracker;
+use bot_core::signals::SignalEngine;
+use bot_core::supervisor::{
+    self, build_risk_manager, persist_kill_in_background, trip_kill, AppTradingFactory,
+    PgStateLoader, Supervisor, TradingFactory, PERSIST_TIMEOUT,
+};
+use chrono::Utc;
+use dashboard_api::halt::{self, HaltState, KillStore, PgKillStore, GENERIC_REASON};
+use dashboard_api::storage::Storage;
+use rust_decimal::Decimal;
+use shared_core::math::decimal::to_f64;
+use shared_core::types::{
+    Alert, AlertKind, AlertSeverity, Fill, RunMode, Venue,
+};
+use shared_core::venues::{PaperVenueClient, VenueClient};
+use tracing::{error, info, warn};
+
+/// Normalization divisor applied to raw cumulative delta before it enters
+/// the regime feature vector (keeps the feature roughly in [-1, 1] for
+/// typical ETH/USDC flow).
+const CUM_DELTA_NORMALIZATION: f64 = 10_000.0;
+/// Cadence for the regime classification task (§2.2: 1s interval).
+const REGIME_INTERVAL_MS: u64 = 1000;
+
+#[tokio::main]
+#[allow(clippy::too_many_lines)] // linear startup sequence
+async fn main() -> anyhow::Result<()> {
+    load_dotenv();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    info!("mm_bot starting (paper trading mode)");
+
+    // 1. Config (§16.2a)
+    let cfg = AppConfig::load().map_err(|e| anyhow::anyhow!("config: {e}"))?;
+    let secrets = cfg.secrets().map_err(|e| anyhow::anyhow!("secrets: {e}"))?.clone();
+
+    // 2. Bus + classifier (§16.2b). With the `ml` feature and a configured
+    //    `regime.model_path`, this loads the PyO3 GMM classifier; otherwise it
+    //    returns the rule-based fallback (§5.3).
+    let (bus, order_cmd_rx, fill_persist_rx) = Bus::new();
+    let classifier = build_classifier(
+        &cfg.regime,
+        cfg.regime.model_path.as_deref().map(std::path::Path::new),
+    );
+
+    // 3. Persistence (§16.1): nothing starts before the database is there
+    //    (OPS-01) and this symbol's fills are loaded (OPS-02): earlier days
+    //    seed position/lots (R-10), today's also drive P&L / fees. A run
+    //    without a database needs MM_NO_DATABASE=1 and stays halted.
+    let api = (cfg.dashboard.host.as_str(), cfg.dashboard.port);
+    let (database, restored) = restore::open_with_state(Some(&secrets.database_url), api, &cfg.trading.symbol)
+        .await
+        .map_err(|e| anyhow::anyhow!("database: {e}"))?;
+    let pool = database.pool.clone();
+    info!(
+        symbol = %cfg.trading.symbol,
+        carryover_fills = restored.carryover.len(),
+        todays_fills = restored.today.len(),
+        "restored persisted fills (position carried over, today's PnL / fees replayed)"
+    );
+
+    // 3c. Durable kill switch (H-B16): read BEFORE quoting/router spawn and fail
+    //     closed (start halted) if the store is missing or unreadable.
+    let kill_store: Option<Arc<dyn KillStore>> =
+        pool.clone().map(|p| Arc::new(PgKillStore::new(p)) as Arc<dyn KillStore>);
+    // Order event log (G3/G10): CREATED/ACK/REJECT/CANCEL, only with a database.
+    let events: Option<Arc<dyn OrderEventSink>> = pool.clone().map(|p| {
+        Arc::new(PgOrderEventSink::new(p, cfg.trading.symbol.clone())) as Arc<dyn OrderEventSink>
+    });
+    let halt = HaltState::with_store(kill_store.clone(), cfg.trading.symbol.clone());
+    let stored_kill = halt::load_initial(kill_store.as_ref(), &cfg.trading.symbol).await;
+    let startup_kill = database.startup_kill(stored_kill);
+
+    spawn_persistence(&cfg, pool.clone(), bus.clone(), fill_persist_rx);
+    // F-13: market-data recorder (trades + top-N books); observer only, drops
+    // rows rather than ever blocking a producer.
+    let _recorder = pool.clone().and_then(|p| {
+        bot_core::persistence::recorder::spawn(p, &bus, &cfg.recorder, &cfg.trading.symbol)
+    });
+
+    // 4. Venue clients — paper (SPEC §2) or live (§7), per execution.mode.
+    let clients = build_venue_clients(&cfg, &bus);
+    // 4b. Venue fills -> bus + persistence for the whole process, also while
+    //     a kill has stopped the router (R-20).
+    //     Realized P&L is stamped on each fill (B-05); the FIFO queue is seeded
+    //     with every persisted fill so closes after a restart match old lots.
+    let fill_pnl = Arc::new(FillPnlTracker::seeded(
+        &restored.carryover.iter().chain(&restored.today).cloned().collect::<Vec<_>>(),
+    ));
+    // F-05: aggregated mid + history for mid_at_fill and the markout job
+    // (fed from the orderbook stream; nothing on the quoting path waits on it).
+    bus.agg_mid.set_stale_ms(cfg.market_data.stale_threshold_ms);
+    let _agg_mid = bot_core::markout::spawn_agg_mid(&bus);
+    if let Some(pool) = &pool {
+        let _markout_job = bot_core::markout::job::spawn(pool.clone(), cfg.trading.symbol.clone(), &bus);
+    }
+    let _fill_forwarders = spawn_fill_forwarder_with(&bus, &clients, &fill_pnl);
+
+    // 5. Market data feeds (§5.1)
+    spawn_feeds(&cfg, &bus);
+
+    // 6. Signal engine + regime classifier (§5.2/§5.3)
+    spawn_signal_and_regime(&cfg, &bus, classifier);
+
+    // 7-9. Quoting engine (§5.4), risk + router (§8.1/§5.5), reconciler (§5.5):
+    //      NOT spawned while a persisted kill is active; the supervisor (14)
+    //      spawns them on clear-kill.
+    //      Startup reconciliation (G5, H-B17) runs first: a venue holding an
+    //      order the bot does not know about halts instead of quoting.
+    let factory: Arc<dyn TradingFactory> = Arc::new(AppTradingFactory {
+        cfg: cfg.clone(),
+        bus: bus.clone(),
+        order_cmd_rx: order_cmd_rx.clone(),
+        clients: clients.clone(),
+        events,
+        halt: halt.clone(),
+    });
+    let trading = supervisor::start_trading(&bus, &halt, startup_kill, &clients, factory.as_ref(), &restored).await;
+
+    // 10. Position / P&L publisher + risk kill triggers (§5.6/§8.3)
+    spawn_risk_publisher(&cfg, &bus, &restored, halt.clone(), pool.clone());
+
+    // 10b. Clock offset monitor (G8, R-14): measure, log, halt on drift.
+    monitors::spawn_clock_monitor(&bus, halt.clone(), ClockMonitorConfig::from_env());
+
+    // 11. Venue health sampler (Page 6) + all-venues-down kill (R-13)
+    monitors::spawn_health_sampler(HealthSamplerConfig::from_app_config(&cfg), &bus, &clients, halt.clone());
+
+    // 12. Dashboard API (§10, ADR-002)
+    spawn_dashboard_api(&cfg, &secrets, &bus, database.storage, pool.clone(), &restored.today, halt.clone());
+
+    // 13. Kill-switch self-test (§16.2e)
+    kill_switch_self_test();
+
+    let _ = bus.alert_tx.send(Alert {
+        severity: AlertSeverity::Info,
+        kind: AlertKind::System,
+        venue: None,
+        message: "mm_bot started (paper mode)".to_string(),
+        timestamp: Utc::now(),
+    });
+
+    // 14. Kill supervisor (§8.3, H-B16). A kill HALTS trading — every open
+    //     order is cancelled at once (repeated until each venue reports 0)
+    //     while quoting/router stop and the kill is persisted in the
+    //     background (R-20, R-21) — but the process stays up so
+    //     market data, P&L, persistence and the dashboard keep working and the
+    //     operator can see the halted state. The PIN-gated clear-kill action
+    //     wakes the supervisor, which drops stale commands, reconciles and
+    //     respawns the trading tasks (bot_core::supervisor).
+    let loader = Arc::new(PgStateLoader { pool: pool.clone(), symbol: cfg.trading.symbol.clone() });
+    tokio::spawn(Supervisor::new(bus.clone(), halt.clone(), clients.clone(), order_cmd_rx, factory, loader).run(trading));
+
+    // 15. Process shutdown on SIGINT / SIGTERM (§16.3). `shutdown` is raised
+    //     BEFORE the kill flag so the supervisor never mistakes a graceful stop
+    //     for a kill (which would be persisted and survive the restart).
+    wait_for_shutdown_signal().await;
+    info!("shutdown signal received, stopping");
+    bus.trigger_shutdown();
+    bus.set_run_mode(RunMode::Killed).await;
+    bus.trigger_kill_switch();
+
+    // Give the kill watcher / cancel-all + persistence flush a moment.
+    shutdown_cancel_all(&clients).await;
+    let _ = bus.alert_tx.send(Alert {
+        severity: AlertSeverity::Critical,
+        kind: AlertKind::System,
+        venue: None,
+        message: "Bot stopped gracefully".to_string(),
+        timestamp: Utc::now(),
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    info!("mm_bot stopped gracefully");
+    Ok(())
+}
+
+/// Resolves on SIGINT (Ctrl-C) or, on Unix, SIGTERM (`docker stop`).
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "SIGTERM handler unavailable; waiting for Ctrl-C only");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Minimal `.env` loader (no extra dependency): sets vars from `./.env`
+/// only when they are not already present in the environment.
+fn load_dotenv() {
+    let Ok(contents) = std::fs::read_to_string(".env") else {
+        return;
+    };
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            let key = key.trim();
+            // Values may be quoted (docker compose reads the same `.env` and
+            // would otherwise interpolate the `$` in the Argon2 hash).
+            let value = value.trim();
+            let value = value
+                .strip_prefix('\'')
+                .and_then(|v| v.strip_suffix('\''))
+                .or_else(|| value.strip_prefix('"').and_then(|v| v.strip_suffix('"')))
+                .unwrap_or(value);
+            if std::env::var_os(key).is_none() {
+                std::env::set_var(key, value);
+            }
+        }
+    }
+}
+
+/// Selects the order-execution backend per `execution.mode` (§7). Defaults to
+/// paper. `Live` requires the `live` build feature; if the binary was built
+/// without it, a CRITICAL alert is raised and the bot stays on paper rather
+/// than silently failing to trade.
+fn build_venue_clients(cfg: &AppConfig, bus: &Bus) -> HashMap<Venue, Arc<dyn VenueClient>> {
+    use bot_core::config::ExecutionMode;
+
+    match cfg.execution.mode {
+        ExecutionMode::Paper => {
+            info!("execution mode: PAPER (simulated fills)");
+            build_paper_clients(cfg, bus)
+        }
+        ExecutionMode::Live => {
+            #[cfg(feature = "live")]
+            {
+                warn!("execution mode: LIVE — placing REAL orders with REAL funds");
+                build_live_clients(cfg, bus)
+            }
+            #[cfg(not(feature = "live"))]
+            {
+                error!(
+                    "execution.mode = live but binary was built without the `live` feature; \
+                     refusing to trade live — falling back to PAPER. Rebuild with \
+                     `--features live` to enable live trading."
+                );
+                let _ = bus.alert_tx.send(Alert {
+                    severity: AlertSeverity::Critical,
+                    kind: AlertKind::System,
+                    message: "live execution requested but `live` feature not compiled; staying on paper"
+                        .to_string(),
+                    venue: None,
+                    timestamp: Utc::now(),
+                });
+                build_paper_clients(cfg, bus)
+            }
+        }
+    }
+}
+
+/// Builds live exchange clients (§7) for every venue that has API credentials
+/// configured. A venue with missing credentials is skipped with a warning (the
+/// Order Router simply routes around an absent venue).
+#[cfg(feature = "live")]
+fn build_live_clients(cfg: &AppConfig, bus: &Bus) -> HashMap<Venue, Arc<dyn VenueClient>> {
+    use shared_core::venues::{
+        BinanceLiveClient, CoinbaseLiveClient, KrakenLiveClient, LiveCredentials,
+    };
+
+    let orderbook_rx = bus.subscribe_orderbook();
+    let keys = match cfg.secrets() {
+        Ok(s) => &s.live_keys,
+        Err(_) => {
+            error!("live mode but secrets unavailable; no live clients built");
+            return HashMap::new();
+        }
+    };
+    let mut clients: HashMap<Venue, Arc<dyn VenueClient>> = HashMap::new();
+
+    if let Some((key, secret)) = &keys.binance {
+        let c = BinanceLiveClient::new(
+            cfg.trading.symbols.binance.clone(),
+            LiveCredentials::new(key.clone(), secret.clone()),
+            &orderbook_rx,
+            &bus.subscribe_trades(),
+        );
+        clients.insert(Venue::Binance, Arc::new(c));
+        info!(venue = %Venue::Binance, "live client enabled");
+    } else {
+        warn!(venue = %Venue::Binance, "no API credentials; venue disabled");
+    }
+
+    if let Some((key, secret, passphrase)) = &keys.coinbase {
+        let mut creds = LiveCredentials::new(key.clone(), secret.clone());
+        if let Some(p) = passphrase {
+            creds = creds.with_passphrase(p.clone());
+        }
+        let c = CoinbaseLiveClient::new(
+            cfg.trading.symbols.coinbase.clone(),
+            creds,
+            &orderbook_rx,
+            &bus.subscribe_trades(),
+        );
+        clients.insert(Venue::Coinbase, Arc::new(c));
+        info!(venue = %Venue::Coinbase, "live client enabled");
+    } else {
+        warn!(venue = %Venue::Coinbase, "no API credentials; venue disabled");
+    }
+
+    if let Some((key, secret)) = &keys.kraken {
+        let c = KrakenLiveClient::new(
+            cfg.trading.symbols.kraken.clone(),
+            LiveCredentials::new(key.clone(), secret.clone()),
+            &orderbook_rx,
+            &bus.subscribe_trades(),
+        );
+        clients.insert(Venue::Kraken, Arc::new(c));
+        info!(venue = %Venue::Kraken, "live client enabled");
+    } else {
+        warn!(venue = %Venue::Kraken, "no API credentials; venue disabled");
+    }
+
+    clients
+}
+
+fn build_paper_clients(cfg: &AppConfig, bus: &Bus) -> HashMap<Venue, Arc<dyn VenueClient>> {
+    let orderbook_rx = bus.subscribe_orderbook();
+    let mut clients: HashMap<Venue, Arc<dyn VenueClient>> = HashMap::new();
+    for venue in [Venue::Binance, Venue::Coinbase, Venue::Kraken] {
+        let (latency, fees) = cfg.paper.venue_params(venue);
+        let client = PaperVenueClient::with_config(venue, &orderbook_rx, bus.subscribe_trades(), latency, fees)
+            .with_fill_model(cfg.paper.fill_model);
+        clients.insert(venue, Arc::new(client));
+    }
+    clients
+}
+
+fn spawn_feeds(cfg: &AppConfig, bus: &Bus) {
+    let depth = cfg.market_data.orderbook_depth;
+    let reconnect = cfg.market_data.reconnect.clone();
+    tokio::spawn(market_data::binance::run(
+        bus.clone(),
+        cfg.trading.symbols.binance.clone(),
+        depth,
+        reconnect.clone(),
+    ));
+    tokio::spawn(market_data::coinbase::run(
+        bus.clone(),
+        cfg.trading.symbols.coinbase.clone(),
+        depth,
+        reconnect.clone(),
+    ));
+    tokio::spawn(market_data::kraken::run(
+        bus.clone(),
+        cfg.trading.symbols.kraken.clone(),
+        depth,
+        reconnect,
+    ));
+}
+
+fn spawn_signal_and_regime(cfg: &AppConfig, bus: &Bus, classifier: Box<dyn Classifier>) {
+    let mut engine = SignalEngine::new(
+        cfg.signals.cum_delta_window_secs,
+        cfg.signals.ofi_levels,
+        cfg.signals.momentum_window_trades,
+        cfg.signals.vol_window_size,
+        cfg.signals.vol_sample_interval_secs,
+        cfg.signals.large_print_threshold_eth,
+        cfg.signals.large_print_tail_window_secs,
+        cfg.signals.large_print_tail_threshold,
+    );
+    let regime_confirm_ticks = cfg.regime.confirm_ticks;
+    let bus = bus.clone();
+    tokio::spawn(async move {
+        let mut trade_rx = bus.subscribe_trades();
+        let mut orderbook_rx = bus.subscribe_orderbook();
+        let mut regime_timer = tokio::time::interval(Duration::from_millis(REGIME_INTERVAL_MS));
+        let mut latest_signal: Option<shared_core::types::SignalState> = None;
+        let mut debouncer = RegimeDebouncer::new(regime_confirm_ticks);
+
+        loop {
+            if bus.is_shutdown() {
+                break;
+            }
+            tokio::select! {
+                Ok(trade) = trade_rx.recv() => {
+                    engine.on_trade(&trade);
+                }
+                Ok(orderbook) = orderbook_rx.recv() => {
+                    engine.on_orderbook(&orderbook);
+                    let state = engine.compute(&orderbook, Utc::now());
+                    latest_signal = Some(state.clone());
+                    let _ = bus.signal_tx.send(state);
+                }
+                _ = regime_timer.tick() => {
+                    if let Some(signal) = &latest_signal {
+                        let features = SignalFeatures::from_signal_state(
+                            signal,
+                            engine.realized_vol(),
+                            CUM_DELTA_NORMALIZATION,
+                        );
+                        let (state, changed) = debouncer.update(classifier.classify(&features));
+                        // Publish every second; aggregator/dashboard treat
+                        // it as a refresh, regime *changes* get an alert.
+                        if changed {
+                            let _ = bus.alert_tx.send(Alert {
+                                severity: AlertSeverity::Info,
+                                kind: AlertKind::System,
+                                venue: None,
+                                message: format!("Regime -> {:?}", state.regime),
+                                timestamp: Utc::now(),
+                            });
+                        }
+                        let _ = bus.regime_tx.send(state);
+                    }
+                }
+            }
+        }
+        info!("signal/regime task stopped");
+    });
+}
+
+/// Maintains a second [`RiskManager`] fed from the broadcast fill stream to
+/// publish `position_tx` / `pnl_tx` snapshots every second and enforce the
+/// daily-loss / max-drawdown kill triggers (§8.3). State matches the
+/// router's instance because both consume the same fills.
+fn spawn_risk_publisher(
+    cfg: &AppConfig,
+    bus: &Bus,
+    restored: &RestoredState,
+    halt: dashboard_api::halt::HaltState,
+    pool: Option<sqlx::PgPool>,
+) {
+    let mut risk = build_risk_manager(cfg, bus, restored);
+    let daily_loss_limit = DailyLossLimit {
+        limit_usd: to_f64(cfg.risk.daily_loss_limit_usd()),
+        pct: to_f64(cfg.risk.daily_loss_pct),
+        capital_usd: to_f64(cfg.risk.capital_usd),
+    };
+    let max_drawdown = cfg.risk.max_drawdown_pct;
+    let stale_ms = cfg.market_data.stale_threshold_ms;
+    let symbol = cfg.trading.symbol.clone();
+    let bus = bus.clone();
+
+    tokio::spawn(async move {
+        // Day start / peak are persisted so a restart keeps them (R-22).
+        let mut throttle = risk_state::WriteThrottle::default();
+        let baseline_failed = Arc::new(AtomicBool::new(false));
+        let mut fill_rx = bus.subscribe_fills();
+        let mut orderbook_rx = bus.subscribe_orderbook();
+        let mut timer = tokio::time::interval(Duration::from_secs(1));
+        // Mids carry their local receive time: a venue whose feed died stops
+        // counting after `stale_threshold_ms` instead of skewing the mark (R-08).
+        let mut mids = FreshMids::new();
+
+        loop {
+            // Keep publishing position/P&L after a kill so the dashboard shows
+            // the halted book; only a process shutdown stops this task.
+            if bus.is_shutdown() {
+                break;
+            }
+            tokio::select! {
+                Ok(orderbook) = orderbook_rx.recv() => {
+                    if let Some(mid) = orderbook.mid_price() {
+                        mids.update(orderbook.venue, mid, Utc::now());
+                    }
+                }
+                Ok(fill) = fill_rx.recv() => {
+                    let now = Utc::now();
+                    let mid = bot_core::restore::fill_mid(&fill, mids.fresh_mid(fill.venue, now, stale_ms));
+                    risk.on_fill(&fill, mid);
+                    let _ = risk.update_drawdown(mids.aggregate(now, stale_ms).max(mid));
+                    let _ = bus.position_tx.send(risk.position_snapshot());
+                }
+                _ = timer.tick() => {
+                    let mid = mids.aggregate(Utc::now(), stale_ms);
+                    if mid <= Decimal::ZERO {
+                        continue;
+                    }
+                    let drawdown = risk.update_drawdown(mid);
+                    if let (Some(pool), Some(b)) = (&pool, risk.baselines()) {
+                        if baseline_failed.swap(false, Ordering::AcqRel) {
+                            throttle.reset();
+                        }
+                        if throttle.due(&b, std::time::Instant::now()) {
+                            spawn_baseline_write(pool.clone(), symbol.clone(), b, Arc::clone(&baseline_failed));
+                        }
+                    }
+                    let pnl = risk.pnl_snapshot(mid);
+                    // Equity-based and re-based at UTC midnight (R-07).
+                    let daily_loss = -to_f64(risk.daily_pnl(mid));
+
+                    let _ = bus.position_tx.send(risk.position_snapshot());
+                    let _ = bus.pnl_tx.send(pnl);
+
+                    let reason = breach_reason(daily_loss, daily_loss_limit, drawdown, max_drawdown);
+                    // Record the halt reason for the dashboard (first-wins: a
+                    // manual kill keeps "manual"; a generic reason is refined
+                    // by a specific one). A kill raised elsewhere (pre-trade
+                    // check) with no breach seen here gets a generic reason so
+                    // the UI still shows HALTED. Every change is persisted
+                    // (H-B16) in the background: the flag never waits on
+                    // the database (R-21).
+                    if bus.is_shutdown() {
+                        break;
+                    }
+                    if let Some(r) = &reason {
+                        if !bus.is_killed() {
+                            error!(daily_loss, drawdown, "risk limit breached, triggering kill switch");
+                            trip_kill(&bus, &halt, r.clone(), "Daily loss / drawdown limit breached — KILL").await;
+                        } else if halt.record(r.clone()) {
+                            persist_kill_in_background(&bus, &halt);
+                        }
+                    } else if bus.is_killed() && halt.record(GENERIC_REASON) {
+                        persist_kill_in_background(&bus, &halt);
+                    }
+                }
+            }
+        }
+        info!("risk publisher stopped");
+    });
+}
+
+/// Upserts the risk baselines on a background task (bounded by
+/// [`PERSIST_TIMEOUT`]); a failure sets `failed` so the next tick retries.
+fn spawn_baseline_write(pool: sqlx::PgPool, symbol: String, b: RiskBaselines, failed: Arc<AtomicBool>) {
+    tokio::spawn(async move {
+        let result = tokio::time::timeout(PERSIST_TIMEOUT, risk_state::save(&pool, &symbol, &b)).await;
+        let err = match result {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "timed out".to_string(),
+        };
+        warn!(error = %err, "risk baselines not persisted; retrying next tick");
+        failed.store(true, Ordering::Release);
+    });
+}
+
+fn spawn_persistence(
+    cfg: &AppConfig,
+    pool: Option<sqlx::PgPool>,
+    bus: Bus,
+    fill_persist_rx: FillPersistReceiver,
+) {
+    let Some(pool) = pool else {
+        return;
+    };
+    let persistence_cfg = cfg.persistence.clone();
+    let symbol = cfg.trading.symbol.clone();
+    tokio::spawn(async move {
+        info!(%symbol, "persistence writer started");
+        PersistenceWriter::new(pool, bus, fill_persist_rx, persistence_cfg, symbol)
+            .run()
+            .await;
+    });
+}
+
+fn spawn_dashboard_api(
+    cfg: &AppConfig,
+    secrets: &bot_core::config::SecretsConfig,
+    bus: &Bus,
+    storage: Storage,
+    db: Option<sqlx::PgPool>,
+    restored_fills: &[Fill],
+    halt: dashboard_api::halt::HaltState,
+) {
+    // Owned clones so the construction can move into the async task, where a
+    // read-only history pool is connected (graceful: None if DB is down).
+    let orderbook_tx = bus.orderbook_tx.clone();
+    let trade_tx = bus.trade_tx.clone();
+    let signal_tx = bus.signal_tx.clone();
+    let regime_tx = bus.regime_tx.clone();
+    let quote_tx = bus.quote_tx.clone();
+    let fill_tx = bus.fill_tx.clone();
+    let position_tx = bus.position_tx.clone();
+    let pnl_tx = bus.pnl_tx.clone();
+    let alert_tx = bus.alert_tx.clone();
+    let health_tx = bus.health_tx.clone();
+    let kill_switch = Arc::clone(&bus.kill_switch);
+    let mode = Arc::clone(&bus.mode_state);
+    let out_tx = dashboard_api::ApiDeps::out_channel();
+    let api_cfg = dashboard_api::ApiConfig {
+        host: cfg.dashboard.host.clone(),
+        port: cfg.dashboard.port,
+        jwt_secret: secrets.jwt_secret.clone(),
+        auth_password_hash: secrets.auth_password_hash.clone(),
+        control_pin: secrets.control_pin.clone(),
+        jwt_expiry_secs: cfg.dashboard.jwt_expiry_secs,
+        quote_interval_ms: cfg.quoting.cycle_interval_ms,
+        stale_threshold_ms: cfg.market_data.stale_threshold_ms,
+        symbol: cfg.trading.symbol.clone(),
+        allowed_origins: cfg.dashboard.allowed_origins.clone(),
+        allowed_hosts: cfg.dashboard.allowed_hosts.clone(),
+        limits: dashboard_api::LimitsInfo {
+            capital_usd: to_f64(cfg.risk.capital_usd),
+            quote_notional_pct: to_f64(cfg.quoting.quote_notional_pct),
+            max_position_pct: to_f64(cfg.risk.max_position_pct),
+            daily_loss_pct: to_f64(cfg.risk.daily_loss_pct),
+            max_drawdown_pct: cfg.risk.max_drawdown_pct,
+        },
+    };
+    let totals = restore::summarize_fills(restored_fills);
+    let seed = dashboard_api::AggSeed {
+        fills_today: totals.fills_today,
+        fills_per_venue: totals.fills_per_venue,
+        fees_per_venue: totals.fees_per_venue.into_iter().map(|(v, d)| (v, to_f64(d))).collect(),
+    };
+
+    tokio::spawn(async move {
+        let deps = Arc::new(dashboard_api::ApiDeps {
+            orderbook_tx,
+            trade_tx,
+            signal_tx,
+            regime_tx,
+            quote_tx,
+            fill_tx,
+            position_tx,
+            pnl_tx,
+            alert_tx,
+            health_tx,
+            kill_switch,
+            halt,
+            mode,
+            storage,
+            db,
+            out_tx,
+            cfg: api_cfg,
+            seed,
+        });
+        if let Err(err) = dashboard_api::serve(deps).await {
+            error!(error = %err, "dashboard api server failed");
+        }
+    });
+}
+
+/// §16.2e: verify the kill-switch propagation path before entering the
+/// main loop (a fresh flag must observe `trigger()` immediately).
+fn kill_switch_self_test() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let switch = KillSwitch::new(Arc::clone(&flag));
+    switch.trigger();
+    assert!(
+        flag.load(Ordering::Acquire),
+        "kill switch self-test failed: flag not set"
+    );
+    info!("kill switch self-test passed");
+}
+
+/// Cancels all open paper orders on every venue in parallel (§16.3 step 2).
+async fn shutdown_cancel_all(clients: &HashMap<Venue, Arc<dyn VenueClient>>) {
+    let futures: Vec<_> = clients
+        .values()
+        .map(|client| {
+            let client = Arc::clone(client);
+            async move {
+                match client.cancel_all().await {
+                    Ok(count) => info!(venue = %client.name(), count, "cancelled open orders"),
+                    Err(err) => error!(venue = %client.name(), error = %err, "cancel_all failed"),
+                }
+            }
+        })
+        .collect();
+    futures_util::future::join_all(futures).await;
+}

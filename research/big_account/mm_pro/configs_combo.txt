@@ -1,0 +1,2 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+toxkeep|mm_pro|tox_pull: true, tox_window_ms: 2000, tox_flow_usd: "{40000/100000}", tox_hold_ms: 3000, keep_queue: true

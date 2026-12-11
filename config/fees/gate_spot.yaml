@@ -1,0 +1,8 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+venue: gate_spot
+checked: "2026-12-07"
+source: https://www.gate.com/fee
+# Per-pair fees exist (pair `fee` field in the public API); the screener reads them live.
+tiers:
+  - { id: retail, maker_bps: "10", taker_bps: "10" }
+  - { id: retail_gt, maker_bps: "9", taker_bps: "9", requirement: "pay fees in GT" }

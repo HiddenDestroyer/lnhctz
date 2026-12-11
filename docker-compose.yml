@@ -1,0 +1,437 @@
+# MM Bot — full stack (ТЗ §16.1). One command brings up everything:
+#   docker compose up --build
+# Then open http://localhost:3300 (dashboard; override with MM_DASHBOARD_PORT). Login credentials come from .env (AUTH_PASSWORD_HASH, CONTROL_PIN).
+# Backend API/WS: http://localhost:8080. Paper trading by default.
+# Every host port is published on 127.0.0.1 only; infra passwords come from .env (no defaults).
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-mm_bot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-mm_bot}
+    # Host port is configurable (5432/5433 are often held by other local
+    # projects); the bot reaches it via compose DNS `timescaledb:5432`.
+    ports:
+      - "127.0.0.1:${MM_TSDB_PORT:-5434}:5432"
+    volumes:
+      - tsdb_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mm_bot}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+    logging: *default-logging
+
+  redis:
+    image: redis:7-alpine
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    ports:
+      - "127.0.0.1:${MM_REDIS_PORT:-6380}:6379"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+    logging: *default-logging
+
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile.bot
+    # Secrets come from the git-ignored .env, never literals here. The Argon2
+    # hash contains `$`: put it in .env inside single quotes (taken literally).
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@timescaledb:5432/${POSTGRES_DB:-mm_bot}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis:6379
+      RUST_LOG: ${RUST_LOG:-info}
+      AUTH_PASSWORD_HASH: ${AUTH_PASSWORD_HASH:?set AUTH_PASSWORD_HASH in .env (README Credentials)}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (>= 32 random bytes)}
+      CONTROL_PIN: ${CONTROL_PIN:?set CONTROL_PIN in .env (6+ digits, not trivial)}
+      # Local paper dev only: MM_DEV_INSECURE=1 in .env boots with weak secrets
+      # (loud WARN). Rejected with execution.mode: live. Never commit it.
+      MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}
+      # Clock-drift kill threshold in ms; empty = bot default (30000).
+      MM_MAX_CLOCK_DRIFT_MS: ${MM_MAX_CLOCK_DRIFT_MS:-}
+      # S2-T03 done: microprice not adopted (mixed by symbol); both bots on mid.
+      MM_FAIR_VALUE: ${MM_FAIR_VALUE:-mid}
+      MM_OFI_ALPHA_BPS: ${MM_OFI_ALPHA_BPS:-0}
+    # Mount config read-only so pair/threshold changes only need a restart
+    # (not an image rebuild).
+    volumes:
+      - ./config:/app/config:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    healthcheck:
+      # bash /dev/tcp probe: the runtime image has bash but no curl/wget. The
+      # Host header must be on the bot's allowed_hosts list. Healthy = HTTP 200
+      # (a halted/killed bot still answers 200 and stays healthy by design;
+      # without its database it answers 503, as the services below do).
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /api/health HTTP/1.0\\r\\nHost: localhost:8080\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    restart: unless-stopped
+    logging: *default-logging
+
+  # 2nd pair instance (multi-pair). Same image, different MM_SYMBOL + port.
+  # Shares DB/Redis/JWT — the dashboard pair-switcher repoints to :8081.
+  bot-btc:
+    build:
+      context: .
+      dockerfile: Dockerfile.bot
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@timescaledb:5432/${POSTGRES_DB:-mm_bot}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis:6379
+      RUST_LOG: ${RUST_LOG:-info}
+      AUTH_PASSWORD_HASH: ${AUTH_PASSWORD_HASH:?set AUTH_PASSWORD_HASH in .env (README Credentials)}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (>= 32 random bytes)}
+      CONTROL_PIN: ${CONTROL_PIN:?set CONTROL_PIN in .env (6+ digits, not trivial)}
+      # Local paper dev only: MM_DEV_INSECURE=1 in .env boots with weak secrets
+      # (loud WARN). Rejected with execution.mode: live. Never commit it.
+      MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}
+      # Clock-drift kill threshold in ms; empty = bot default (30000).
+      MM_MAX_CLOCK_DRIFT_MS: ${MM_MAX_CLOCK_DRIFT_MS:-}
+      # Per-instance pair override (derives venue spellings).
+      MM_SYMBOL: "BTC/USDT"
+      # S2-T02 paper A/B switch for this instance only (default off).
+      # S2-T02 not adopted (two runs, quotes pushed off the touch); default off.
+      MM_TOXICITY_ENABLED: ${MM_BTC_TOXICITY_ENABLED:-false}
+      MM_FAIR_VALUE: ${MM_BTC_FAIR_VALUE:-mid}
+      MM_OFI_ALPHA_BPS: ${MM_BTC_OFI_ALPHA_BPS:-0}
+    volumes:
+      - ./config:/app/config:ro
+    ports:
+      - "127.0.0.1:8081:8080"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /api/health HTTP/1.0\\r\\nHost: localhost:8080\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    restart: unless-stopped
+    logging: *default-logging
+
+  # S5 Polymarket paper rewards maker (PAPER ONLY: public CLOB data, simulated
+  # quotes; no wallet, keys or order entry). Same image, binary pm_bot, own
+  # read-only API + WS on :8082 (same JWT secret: the :8080 login works).
+  # Config: config/polymarket.yaml. Rebuild alone:
+  #   docker compose up -d --build --no-deps pm-bot
+  pm-bot:
+    build:
+      context: .
+      dockerfile: Dockerfile.bot
+    command: ["pm_bot"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@timescaledb:5432/${POSTGRES_DB:-mm_bot}
+      RUST_LOG: ${RUST_LOG:-info}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (>= 32 random bytes)}
+      CONTROL_PIN: ${CONTROL_PIN:?set CONTROL_PIN in .env (6+ digits, not trivial)}
+      MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}
+      PM_CONFIG_PATH: config/polymarket.yaml
+    volumes:
+      - ./config:/app/config:ro
+    ports:
+      - "127.0.0.1:8082:8082"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8082 && printf 'GET /api/health HTTP/1.0\\r\\nHost: localhost:8082\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    restart: unless-stopped
+    logging: *default-logging
+
+  screener:
+    # S6 market-making coin screener (ADR-S6): public REST market data only (Gate.io, MEXC, Binance), no keys.
+    build:
+      context: .
+      dockerfile: Dockerfile.bot
+    command: ["screener"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@timescaledb:5432/${POSTGRES_DB:-mm_bot}
+      RUST_LOG: ${RUST_LOG:-info}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (>= 32 random bytes)}
+      CONTROL_PIN: ${CONTROL_PIN:?set CONTROL_PIN in .env (6+ digits, not trivial)}
+      MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}
+      SCR_CONFIG_PATH: config/screener.yaml
+    volumes:
+      - ./config:/app/config:ro
+    ports:
+      - "127.0.0.1:8084:8084"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8084 && printf 'GET /api/health HTTP/1.0\\r\\nHost: localhost:8084\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    restart: unless-stopped
+    logging: *default-logging
+
+  arb-bot:
+    # S6-ARB live arbitrage monitor (ADR-S6-ARB): public WS books + public REST funding, no keys, no orders.
+    build:
+      context: .
+      dockerfile: Dockerfile.bot
+    command: ["arb_bot"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@timescaledb:5432/${POSTGRES_DB:-mm_bot}
+      RUST_LOG: ${RUST_LOG:-info}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (>= 32 random bytes)}
+      CONTROL_PIN: ${CONTROL_PIN:?set CONTROL_PIN in .env (6+ digits, not trivial)}
+      MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}
+      ARB_CONFIG_PATH: config/arbitrage.yaml
+    volumes:
+      - ./config:/app/config:ro
+    ports:
+      - "127.0.0.1:8083:8083"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8083 && printf 'GET /api/health HTTP/1.0\\r\\nHost: localhost:8083\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    restart: unless-stopped
+    logging: *default-logging
+
+  platform:
+    # F1 platform data layer (BLUEPRINT ADR-P9): public WS/REST market data of 5 venues -> pf_* tables + catalog.
+    # No keys, no orders.
+    build:
+      context: .
+      dockerfile: Dockerfile.bot
+    command: ["platform"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@timescaledb:5432/${POSTGRES_DB:-mm_bot}
+      RUST_LOG: ${RUST_LOG:-info}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (>= 32 random bytes)}
+      CONTROL_PIN: ${CONTROL_PIN:?set CONTROL_PIN in .env (6+ digits, not trivial)}
+      MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}
+      PF_CONFIG_PATH: config/platform.yaml
+    volumes:
+      - ./config:/app/config:ro
+    ports:
+      - "127.0.0.1:8085:8085"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8085 && printf 'GET /api/health HTTP/1.0\\r\\nHost: localhost:8085\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+    restart: unless-stopped
+    logging: *default-logging
+
+  terminal:
+    # F2 manual PAPER trading terminal (BLUEPRINT ADR-P7 addendum): public market data + in-process paper engine.
+    # No keys, no venue order calls. Own service so terminal deploys never restart the `platform` recorder.
+    build:
+      context: .
+      dockerfile: Dockerfile.bot
+    command: ["terminal"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@timescaledb:5432/${POSTGRES_DB:-mm_bot}
+      RUST_LOG: ${RUST_LOG:-info}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (>= 32 random bytes)}
+      CONTROL_PIN: ${CONTROL_PIN:?set CONTROL_PIN in .env (6+ digits, not trivial)}
+      MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}
+      TM_CONFIG_PATH: config/terminal.yaml
+    volumes:
+      - ./config:/app/config:ro
+    ports:
+      - "127.0.0.1:8086:8086"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8086 && printf 'GET /api/health HTTP/1.0\\r\\nHost: localhost:8086\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+    logging: *default-logging
+
+  record-mexc:
+    # MM-V01 public market-data recorder for MEXC spot (maker fee 0): top-20 book + trades of BTCUSDT / ETHUSDT into
+    # mdx_book / mdx_trades. PUBLIC WEBSOCKET ONLY: no keys, no order endpoints. Profile `mexc`: a plain `docker compose up`
+    # does not start it, `docker compose up -d record-mexc` does.
+    profiles: ["mexc"]
+    build:
+      context: .
+      dockerfile: Dockerfile.bot
+    command: ["record_mexc"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@timescaledb:5432/${POSTGRES_DB:-mm_bot}
+      RUST_LOG: ${RUST_LOG:-info}
+      MDX_SYMBOLS: ${MDX_SYMBOLS:-BTCUSDT,ETHUSDT}
+      MDX_DEPTH: ${MDX_DEPTH:-20}
+      MDX_SNAPSHOT_MS: ${MDX_SNAPSHOT_MS:-250}
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    restart: unless-stopped
+    logging: *default-logging
+
+  strategy-host:
+    # F3 strategy instances (BLUEPRINT ADR-P2): public market data + in-process paper engine, config/strategies.yaml.
+    # PAPER ONLY, no keys, no venue order calls. Own service so its deploys never restart the recorder or the terminal.
+    build:
+      context: .
+      dockerfile: Dockerfile.bot
+      args:
+        GIT_SHA: ${GIT_SHA:-unknown}
+    command: ["strategy_host"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@timescaledb:5432/${POSTGRES_DB:-mm_bot}
+      RUST_LOG: ${RUST_LOG:-info}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (>= 32 random bytes)}
+      CONTROL_PIN: ${CONTROL_PIN:?set CONTROL_PIN in .env (6+ digits, not trivial)}
+      MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}
+      ST_CONFIG_PATH: config/strategies.yaml
+      ST_NOTIFY_CMD: ${MM_ST_NOTIFY_CMD:-}
+    volumes:
+      - ./config:/app/config:ro
+      - strategy_captures:/captures
+      - strategy_journal:/journal
+    ports:
+      - "127.0.0.1:8087:8087"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8087 && printf 'GET /api/health HTTP/1.0\\r\\nHost: localhost:8087\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+    logging: *default-logging
+
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+      args:
+        # NEXT_PUBLIC_* are inlined at build; the browser (on the host) reaches
+        # the bot via the host-mapped port.
+        NEXT_PUBLIC_DATA_MODE: live
+        NEXT_PUBLIC_API_URL: http://localhost:8080
+        NEXT_PUBLIC_WS_URL: ws://localhost:8080/ws
+    # Host port configurable: 3000 is commonly taken by other local projects.
+    ports:
+      - "127.0.0.1:${MM_DASHBOARD_PORT:-3300}:3000"
+    depends_on:
+      - bot
+    healthcheck:
+      # The dashboard has no /api/health route; GET / (200) proves Next serves.
+      # The standalone server binds the container hostname, not 127.0.0.1.
+      test: ["CMD-SHELL", "wget -q -T 5 -O /dev/null http://$$(hostname):3000/"]
+      interval: 15s
+      timeout: 6s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+    logging: *default-logging
+
+  prometheus:
+    image: prom/prometheus
+    volumes:
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+    restart: unless-stopped
+    logging: *default-logging
+
+  grafana:
+    image: grafana/grafana
+    # Moved off 3000 so the dashboard owns http://localhost:3000.
+    ports:
+      - "127.0.0.1:3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?set GRAFANA_PASSWORD in .env}
+    volumes:
+      - grafana_data:/var/lib/grafana
+    restart: unless-stopped
+    logging: *default-logging
+
+  # Daily pg_dump -Fc into ./backups (gitignored), newest 7 kept. See
+  # docs/RUNBOOK.md section 8. One-off run: docker compose exec backup sh /scripts/backup.sh
+  backup:
+    image: timescale/timescaledb:latest-pg16
+    entrypoint: ["sh", "/scripts/backup.sh", "loop"]
+    environment:
+      PGHOST: timescaledb
+      PGUSER: ${POSTGRES_USER:-mm_bot}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      PGDATABASE: ${POSTGRES_DB:-mm_bot}
+      BACKUP_AT_UTC: ${MM_BACKUP_AT_UTC:-03:15}
+      BACKUP_KEEP: ${MM_BACKUP_KEEP:-3}
+    volumes:
+      - ./scripts/backup.sh:/scripts/backup.sh:ro
+      - ./backups:/backups
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    restart: unless-stopped
+    logging: *default-logging
+
+  # Heartbeat watchdog (O-07, OPS-01, OPS-04): polls the database, /api/health of
+  # the bots, recorders, terminal and strategy-host and the age of their newest rows, writes ONE CRITICAL
+  # alerts row per outage. Notifier hook: WATCHDOG_NOTIFY_CMD. See
+  # docs/RUNBOOK.md section 14.
+  watchdog:
+    image: timescale/timescaledb:latest-pg16
+    entrypoint: ["sh", "/scripts/watchdog.sh"]
+    environment:
+      PGHOST: timescaledb
+      PGUSER: ${POSTGRES_USER:-mm_bot}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      PGDATABASE: ${POSTGRES_DB:-mm_bot}
+      WATCHDOG_THRESHOLD_S: ${MM_WATCHDOG_THRESHOLD_S:-180}
+      WATCHDOG_INTERVAL_S: ${MM_WATCHDOG_INTERVAL_S:-15}
+      WATCHDOG_NOTIFY_CMD: ${MM_WATCHDOG_NOTIFY_CMD:-}
+    volumes:
+      - ./scripts/watchdog.sh:/scripts/watchdog.sh:ro
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    restart: unless-stopped
+    logging: *default-logging
+
+volumes:
+  tsdb_data:
+  redis_data:
+  grafana_data:
+  strategy_captures:
+  strategy_journal:
